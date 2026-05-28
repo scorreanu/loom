@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""FTS5 search over both memory tiers. Returns JSON to stdout."""
+"""FTS5 search over both memory tiers. Returns JSON to stdout.
+
+Default scope excludes the fleeting tier — fleeting notes are pre-curation
+capture from PreCompact sweeps and would pollute everyday searches. Pass
+--include-fleeting to widen, or --only-fleeting to inspect what is pending
+refinement.
+"""
 from __future__ import annotations
 
 import argparse
@@ -18,6 +24,7 @@ SCRIPTS_DIR = HOME / ".claude" / "skills" / "memory" / "scripts"
 
 
 def latest_md_mtime() -> float:
+    """Latest mtime across both tiers (permanent + fleeting in each)."""
     latest = 0.0
     for base in (GLOBAL_DIR, PROJECTS_DIR):
         if not base.is_dir():
@@ -53,12 +60,19 @@ def build_match(query: str) -> str:
     return " ".join(fts5_escape(t) for t in tokens)
 
 
-def run_search(query: str, scope: str, mem_type: str | None, epic: str | None, limit: int) -> list[dict]:
+def run_search(
+    query: str,
+    scope: str,
+    mem_type: str | None,
+    epic: str | None,
+    limit: int,
+    tier_filter: str,
+) -> list[dict]:
     match = build_match(query)
     if not match:
         return []
     sql = (
-        "SELECT name, scope, type, description, path, epic, bm25(memories) AS score "
+        "SELECT name, scope, tier, type, description, path, epic, bm25(memories) AS score "
         "FROM memories WHERE memories MATCH ?"
     )
     params: list = [match]
@@ -71,6 +85,11 @@ def run_search(query: str, scope: str, mem_type: str | None, epic: str | None, l
     if epic:
         sql += " AND epic = ?"
         params.append(epic)
+    if tier_filter == "permanent":
+        sql += " AND tier = 'permanent'"
+    elif tier_filter == "fleeting":
+        sql += " AND tier = 'fleeting'"
+    # tier_filter == "all" adds no constraint
     sql += " ORDER BY score LIMIT ?"
     params.append(limit)
     conn = sqlite3.connect(INDEX_PATH)
@@ -82,11 +101,12 @@ def run_search(query: str, scope: str, mem_type: str | None, epic: str | None, l
         {
             "name": r[0],
             "scope": r[1],
-            "type": r[2],
-            "description": r[3],
-            "path": r[4],
-            "epic": r[5] or None,
-            "score": r[6],
+            "tier": r[2],
+            "type": r[3],
+            "description": r[4],
+            "path": r[5],
+            "epic": r[6] or None,
+            "score": r[7],
         }
         for r in rows
     ]
@@ -99,9 +119,26 @@ def main() -> int:
     ap.add_argument("--scope", default="all", choices=["all", "global", "project"])
     ap.add_argument("--epic")
     ap.add_argument("--limit", type=int, default=10)
+    tier_group = ap.add_mutually_exclusive_group()
+    tier_group.add_argument(
+        "--include-fleeting",
+        action="store_true",
+        help="Include fleeting notes alongside permanent ones (default: permanent only)",
+    )
+    tier_group.add_argument(
+        "--only-fleeting",
+        action="store_true",
+        help="Search only the fleeting tier (useful before running memctl refine)",
+    )
     args = ap.parse_args()
+    if args.only_fleeting:
+        tier_filter = "fleeting"
+    elif args.include_fleeting:
+        tier_filter = "all"
+    else:
+        tier_filter = "permanent"
     ensure_fresh_index()
-    hits = run_search(args.query, args.scope, args.mem_type, args.epic, args.limit)
+    hits = run_search(args.query, args.scope, args.mem_type, args.epic, args.limit, tier_filter)
     print(json.dumps(hits, indent=2))
     return 0
 

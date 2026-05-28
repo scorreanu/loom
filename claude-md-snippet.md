@@ -1,13 +1,13 @@
 ## Memory tiers
 
-Local agent memory lives in two tiers:
+Local agent memory lives in two tiers, each split into a **permanent** layer (curated, indexed in `MEMORY.md`) and a **fleeting** layer (pre-curation captures written by the PreCompact sweep, triaged by `memctl refine`):
 
-- **Global** — `~/.claude/memory/` — loaded into every session regardless of cwd. Cross-project facts about the user, durable preferences, broadly-applicable external system pointers.
-- **Project** — `~/.claude/projects/<encoded-cwd>/memory/` — loaded only when cwd matches. Repo-specific facts, debug recipes, project state.
+- **Global** — `~/.claude/memory/` (permanent) + `~/.claude/memory/fleeting/` — loaded into every session regardless of cwd. Cross-project facts about the user, durable preferences, broadly-applicable external system pointers.
+- **Project** — `~/.claude/projects/<encoded-cwd>/memory/` (permanent) + `.../memory/fleeting/` — loaded only when cwd matches. Repo-specific facts, debug recipes, project state.
 
-Both tiers use identical markdown + frontmatter conventions. Both `MEMORY.md` indexes auto-load at session start.
+Both tiers use identical markdown + frontmatter conventions. Both **permanent** `MEMORY.md` indexes auto-load at session start; **fleeting** notes do not appear in `MEMORY.md` and are excluded from `memctl search` by default.
 
-For just-in-time retrieval of memory bodies (vs. always-loaded indexes), use the `memory` skill: `~/.claude/skills/memory/scripts/memctl search "<query>"`. The skill also exposes `read`, `links`, `route`, and `reindex` subcommands.
+For just-in-time retrieval of memory bodies (vs. always-loaded indexes), use the `memory` skill: `~/.claude/skills/memory/scripts/memctl search "<query>"`. The skill also exposes `read`, `links`, `route`, `reindex`, `list-fleeting`, and `refine` subcommands. Pass `--include-fleeting` or `--only-fleeting` to `search` to widen / narrow to the fleeting layer.
 
 Routing — when writing a new memory, the tier depends on its content:
 - `user` type → always **global**.
@@ -15,11 +15,15 @@ Routing — when writing a new memory, the tier depends on its content:
 - `project` type → always **project**.
 - `reference` type → **global** if the external system is cross-cutting; **project** if specific to one repo / dataset / dashboard.
 
+The routing rules apply to both layers — a fleeting note belongs in the same tier where its eventual permanent form would live; only the directory differs.
+
 When ambiguous, prefer **project** (promoting a memory later is easier than demoting it). The `memctl route "<one-line summary>"` helper applies these rules and prints a recommendation.
 
 Full routing table: `~/.claude/skills/memory/routes.md`.
 
-**Subagents**: do **not** auto-load memory files. Pass condensed memory snippets directly in the subagent prompt. If a subagent must search, treat `memctl` as read-only — never have a subagent write memory files.
+**Refining the fleeting backlog**: when the SessionStart nudge fires, or when you hit a natural pause, run `~/.claude/skills/memory/scripts/memctl refine --dry-run` to preview decisions, then `memctl refine` to apply them. Each fleeting note is triaged as PROMOTE / MERGE / DISCARD / DEFER.
+
+**Subagents**: do **not** auto-load memory files. Pass condensed memory snippets directly in the subagent prompt. If a subagent must search, treat `memctl` as read-only — never have a subagent write memory files. The `memctl refine` subagent is the one sanctioned exception (it operates only on the fleeting layer, spawned by the user via `memctl`).
 
 ## Multi-agent workflow
 

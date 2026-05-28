@@ -3,19 +3,23 @@
 #
 # Usage:
 #   memctl search "<query>" [--type T] [--scope all|global|project] [--epic K] [--limit N]
+#                           [--include-fleeting | --only-fleeting]
 #   memctl read <name>
 #   memctl links <name> [--hops 1|2]
 #   memctl reindex
 #   memctl route "<one-line description>"
+#   memctl list-fleeting [--tier all|global|project]
+#   memctl refine [--dry-run] [--tier all|global|project] [--limit N]
 
 set -euo pipefail
 
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_DIR="$(cd "$SCRIPTS_DIR/.." && pwd)"
 PY="${PYTHON:-python3}"
+REFINE_MODEL="${MEMCTL_REFINE_MODEL:-claude-haiku-4-5-20251001}"
 
 usage() {
-  sed -n '2,12p' "$0"
+  sed -n '2,14p' "$0"
   exit 1
 }
 
@@ -40,7 +44,7 @@ if db.exists():
     row = conn.execute("SELECT path FROM memories WHERE name = ? LIMIT 1", (name,)).fetchone()
     if row:
         print(row[0]); sys.exit(0)
-# fallback: search the two tiers by file stem
+# fallback: search both tiers (permanent + fleeting) by file stem
 candidates = []
 for base in [Path.home()/".claude"/"memory", Path.home()/".claude"/"projects"]:
     if base.is_dir():
@@ -62,6 +66,62 @@ PY
     ;;
   reindex)
     exec "$PY" "$SCRIPTS_DIR/reindex.py"
+    ;;
+  list-fleeting)
+    "$PY" "$SCRIPTS_DIR/list_fleeting.py" "$@"
+    ;;
+  refine)
+    dry_run="false"
+    tier="all"
+    limit=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --dry-run) dry_run="true"; shift ;;
+        --tier) tier="$2"; shift 2 ;;
+        --limit) limit="$2"; shift 2 ;;
+        *) echo "memctl refine: unknown flag '$1'" >&2; exit 2 ;;
+      esac
+    done
+
+    prompt_file="$SCRIPTS_DIR/refine-prompt.md"
+    if [ ! -f "$prompt_file" ]; then
+      echo "memctl refine: prompt file missing at $prompt_file" >&2
+      exit 1
+    fi
+    if ! command -v claude >/dev/null 2>&1; then
+      echo "memctl refine: claude CLI not on PATH" >&2
+      exit 1
+    fi
+
+    # Collect fleeting paths via the list_fleeting helper (paths only, no header).
+    list_args=(--tier "$tier" --paths-only)
+    if [ -n "$limit" ]; then
+      list_args+=(--limit "$limit")
+    fi
+    paths="$("$PY" "$SCRIPTS_DIR/list_fleeting.py" "${list_args[@]}")"
+    if [ -z "${paths:-}" ]; then
+      echo "no fleeting notes to refine"
+      exit 0
+    fi
+
+    mode="apply"
+    [ "$dry_run" = "true" ] && mode="dry-run"
+
+    # Build the prompt: template + context, fed via stdin to claude.
+    tmp_prompt="$(mktemp -t memctl-refine.XXXXXX)"
+    trap 'rm -f "$tmp_prompt"' EXIT
+    {
+      cat "$prompt_file"
+      printf 'MODE: %s\n' "$mode"
+      printf 'FLEETING_PATHS:\n%s\n' "$paths"
+    } > "$tmp_prompt"
+
+    permission_mode="acceptEdits"
+    [ "$mode" = "dry-run" ] && permission_mode="plan"
+
+    claude -p "$(cat "$tmp_prompt")" \
+           --model "$REFINE_MODEL" \
+           --permission-mode "$permission_mode"
     ;;
   route)
     [ $# -ge 1 ] || { echo "memctl route: missing description" >&2; exit 2; }

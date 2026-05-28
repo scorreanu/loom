@@ -5,6 +5,8 @@ Two tiers exist:
 - **global** — `~/.claude/memory/` — loaded into every session, regardless of cwd. Cross-project, cross-repo, cross-time facts.
 - **project** — `~/.claude/projects/<encoded-cwd>/memory/` — loaded only in sessions whose cwd matches. Repo-specific facts.
 
+Each tier has two layers — **permanent** (the tier root, indexed in `MEMORY.md`) and **fleeting** (the `fleeting/` subdir, written by the PreCompact sweep, triaged by `memctl refine`). The routing rules below apply to both layers: a fleeting note belongs in the same tier where its eventual permanent form would live. Only the directory differs.
+
 When writing a new memory, choose the tier from the table below. When the call is ambiguous, prefer **project** — promoting later is cheap; demoting a global memory after it's been relied on across sessions is harder.
 
 ## Decision table
