@@ -4,7 +4,7 @@ Persistent memory and a structured multi-agent workflow for [Claude Code](https:
 
 Loom weaves two things into your Claude Code setup:
 
-- **Memory** — a two-tier markdown memory system (`global` + `project`) that survives across sessions, with an FTS5-indexed search CLI (`memctl`), auto-indexing hooks, and a PreCompact sweep that retrospectively extracts memory-worthy signals before context gets compacted.
+- **Memory** — a two-tier markdown memory system (`global` + `project`), each tier split Zettelkasten-style into a **permanent** layer (curated, indexed in `MEMORY.md`) and a **fleeting** layer (liberal pre-curation captures from PreCompact sweeps, triaged later by `memctl refine`). Survives across sessions, with an FTS5-indexed search CLI (`memctl`), auto-indexing hooks, and a PreCompact sweep that retrospectively extracts memory-worthy signals before context gets compacted.
 - **Agent workflow** — a four-stage pipeline for non-trivial implementation tasks: **architect → devils-advocate → implementer → reviewer**. Each stage runs as a dedicated subagent with its own focus, escalation rules, and loop caps.
 
 The two systems are independent but composable: the agents consult memory before deciding, and the memory hooks capture signal from agent sessions just like any other.
@@ -68,7 +68,7 @@ Three hooks are registered:
 
 | Event | Matcher | Script | Purpose |
 |---|---|---|---|
-| `SessionStart` | — | `session-start-hook.sh` | Ensure the global memory dir exists, seed `MEMORY.md` if missing |
+| `SessionStart` | — | `session-start-hook.sh` | Ensure the global memory dir exists, seed `MEMORY.md` if missing, nudge the model to run `memctl refine` when the fleeting backlog crosses a threshold |
 | `PostToolUse` | `Write\|Edit` | `post-write-hook.sh` | Reindex the FTS5 store whenever a `*/memory/*.md` file is written |
 | `PreCompact` | — | `precompact-sweep-hook.sh` | Spawn a headless Haiku subagent against a snapshot of the transcript to extract memory-worthy moments before context is compacted |
 
@@ -76,10 +76,17 @@ Three hooks are registered:
 
 ## How memory works
 
-### Two tiers
+### Two tiers, two layers each
+
+Loom organises memory Zettelkasten-style: every tier has a **permanent** layer (curated, indexed, returned by default search) and a **fleeting** layer (liberal capture, not indexed, triaged later).
 
 - **Global** (`~/.claude/memory/`) — facts about you, the user. Loaded into every session. Examples: your role, preferences, cross-cutting external system pointers ("bugs are tracked in Linear project FOO").
 - **Project** (`~/.claude/projects/<encoded-cwd>/memory/`) — facts about *this* codebase, this repo, this dataset. Loaded only when cwd matches. Examples: ongoing initiative goals, debug recipes, who's working on what.
+
+Inside each tier:
+
+- **Permanent layer** lives at the tier root. Indexed in `MEMORY.md` (auto-loaded at session start). Returned by `memctl search` by default.
+- **Fleeting layer** lives in a `fleeting/` subdirectory. Not indexed in `MEMORY.md`. Excluded from `memctl search` by default. Written by the PreCompact sweep when in-conversation judgment might have missed a memory-worthy moment. Triaged into permanent (or discarded) by `memctl refine`.
 
 Both tiers use the same file format:
 
@@ -117,19 +124,38 @@ The `memctl` CLI is the single entrypoint for memory operations:
 
 ```bash
 ~/.claude/skills/memory/scripts/memctl search "siriguejo timeout"
+~/.claude/skills/memory/scripts/memctl search "auth middleware" --only-fleeting
 ~/.claude/skills/memory/scripts/memctl read feedback-prefer-terse-summaries
 ~/.claude/skills/memory/scripts/memctl links besec-8718-revert-lesson
 ~/.claude/skills/memory/scripts/memctl route "user prefers terse summaries"
+~/.claude/skills/memory/scripts/memctl list-fleeting
+~/.claude/skills/memory/scripts/memctl refine --dry-run
+~/.claude/skills/memory/scripts/memctl refine
 ~/.claude/skills/memory/scripts/memctl reindex
 ```
 
-Search hits FTS5 across both tiers; `route` applies the routing rules and prints a recommended tier.
+Search hits FTS5 across both tiers (permanent layer only, by default; pass `--include-fleeting` or `--only-fleeting` to widen). `route` applies the routing rules and prints a recommended tier. `list-fleeting` shows what's pending refinement; `refine` spawns a Haiku subagent to triage it.
 
-### The PreCompact sweep
+### The PreCompact sweep (fleeting capture)
 
-When your context is about to be compacted (auto or `/compact`), a headless Claude subagent runs in the background against a snapshot of the transcript. It re-reads the last N turns with fresh eyes, applies the memory-worthiness filters, and writes any survivors as memory files — closing the gap where in-conversation judgment missed something.
+When your context is about to be compacted (auto or `/compact`), a headless Claude subagent runs in the background against a snapshot of the transcript. It re-reads the last N turns with fresh eyes, applies a liberal memory-worthiness filter, and writes any survivors into the **fleeting layer** of the appropriate tier — closing the gap where in-conversation judgment missed something.
+
+Fleeting notes are not indexed in `MEMORY.md` and are excluded from `memctl search` by default, so they do not pollute everyday recall. They are normal markdown files with frontmatter, and live in `~/.claude/memory/fleeting/` (global) or `~/.claude/projects/<encoded-cwd>/memory/fleeting/` (project).
 
 Activity is logged to `~/.claude/memory/.precompact-sweep.log`. The hook returns immediately (exit 0) so compaction is not delayed.
+
+### Refinement (`memctl refine`)
+
+Fleeting notes are pre-curation by design — they exist to be triaged. `memctl refine` spawns a headless Haiku subagent that reads every pending fleeting note, groups them by topic, and picks one of:
+
+- **PROMOTE** — write a structured permanent memory in the same tier, add a `MEMORY.md` entry, delete the fleeting source(s).
+- **MERGE** — fold the fleeting content into an existing permanent memory, delete the fleeting source(s).
+- **DISCARD** — delete a noisy / duplicate / already-known fleeting note.
+- **DEFER** — leave the note in place for a later pass.
+
+`--dry-run` plans the actions in `plan` permission mode without writing. Tune the model with `MEMCTL_REFINE_MODEL` (default `claude-haiku-4-5-20251001`).
+
+The `SessionStart` hook counts pending fleeting notes across both tiers and emits a non-blocking nudge into the model's context when the count meets / exceeds `MEMORY_REFINE_NUDGE_THRESHOLD` (default `10`), so refinement does not silently fall off the radar.
 
 ---
 

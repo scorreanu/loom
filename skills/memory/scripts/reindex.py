@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Rebuild the FTS5 index at ~/.claude/memory/.index.db from both memory tiers.
 
+Two tiers (global, project) × two layers each (permanent, fleeting):
+
+  ~/.claude/memory/                                 # global permanent
+  ~/.claude/memory/fleeting/                        # global fleeting
+  ~/.claude/projects/<enc-cwd>/memory/              # project permanent
+  ~/.claude/projects/<enc-cwd>/memory/fleeting/     # project fleeting
+
 Source of truth: the .md files. This index is fully derivable; deleting
 .index.db and re-running this script reconstructs it.
 """
@@ -68,26 +75,49 @@ def extract_links(body: str) -> list[str]:
     return sorted({m.strip() for m in WIKILINK_RE.findall(body)})
 
 
+def is_fleeting(path: Path) -> bool:
+    return path.parent.name == "fleeting"
+
+
+def memory_root(path: Path) -> Path:
+    """The tier root for `path` — either GLOBAL_DIR or a project's memory/ dir."""
+    return path.parent.parent if is_fleeting(path) else path.parent
+
+
+def infer_tier(path: Path) -> str:
+    return "fleeting" if is_fleeting(path) else "permanent"
+
+
 def infer_scope(path: Path) -> str:
-    return "global" if path.parent == GLOBAL_DIR else "project"
+    return "global" if memory_root(path) == GLOBAL_DIR else "project"
 
 
 def infer_project_path(path: Path) -> str:
-    if path.parent == GLOBAL_DIR:
+    root = memory_root(path)
+    if root == GLOBAL_DIR:
         return ""
-    # ~/.claude/projects/<encoded-cwd>/memory/<file>.md
-    return path.parent.parent.name
+    # root is `~/.claude/projects/<encoded-cwd>/memory`; encoded cwd is its parent name.
+    return root.parent.name
 
 
 def memory_files() -> list[Path]:
     files: list[Path] = []
+    # Global tier: permanent + fleeting
     if GLOBAL_DIR.is_dir():
         files.extend(p for p in GLOBAL_DIR.glob("*.md") if p.name != "MEMORY.md")
+        fleeting_dir = GLOBAL_DIR / "fleeting"
+        if fleeting_dir.is_dir():
+            files.extend(p for p in fleeting_dir.glob("*.md") if p.name != "MEMORY.md")
+    # Project tier: each project's permanent + fleeting
     if PROJECTS_DIR.is_dir():
         for project in PROJECTS_DIR.iterdir():
             mem_dir = project / "memory"
-            if mem_dir.is_dir():
-                files.extend(p for p in mem_dir.glob("*.md") if p.name != "MEMORY.md")
+            if not mem_dir.is_dir():
+                continue
+            files.extend(p for p in mem_dir.glob("*.md") if p.name != "MEMORY.md")
+            fleeting_dir = mem_dir / "fleeting"
+            if fleeting_dir.is_dir():
+                files.extend(p for p in fleeting_dir.glob("*.md") if p.name != "MEMORY.md")
     return files
 
 
@@ -101,6 +131,7 @@ def build_index() -> dict:
         CREATE VIRTUAL TABLE memories USING fts5(
           name UNINDEXED,
           scope UNINDEXED,
+          tier UNINDEXED,
           project_path UNINDEXED,
           type UNINDEXED,
           description,
@@ -113,7 +144,13 @@ def build_index() -> dict:
         )
         """
     )
-    counts = {"global": 0, "project": 0, "errors": 0}
+    counts = {
+        "global_permanent": 0,
+        "global_fleeting": 0,
+        "project_permanent": 0,
+        "project_fleeting": 0,
+        "errors": 0,
+    }
     for path in memory_files():
         try:
             text = path.read_text(encoding="utf-8")
@@ -124,17 +161,19 @@ def build_index() -> dict:
         meta, body = parse_frontmatter(text)
         metadata = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
         scope = (metadata.get("scope") if isinstance(metadata, dict) else None) or infer_scope(path)
+        tier = (metadata.get("tier") if isinstance(metadata, dict) else None) or infer_tier(path)
         mem_type = (metadata.get("type") if isinstance(metadata, dict) else None) or ""
         epic = (metadata.get("epic") if isinstance(metadata, dict) else None) or ""
         name = meta.get("name") or path.stem
         description = meta.get("description") or ""
         links = extract_links(body)
         conn.execute(
-            "INSERT INTO memories (name, scope, project_path, type, description, body, links, epic, path, mtime) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO memories (name, scope, tier, project_path, type, description, body, links, epic, path, mtime) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 name,
                 scope,
+                tier,
                 infer_project_path(path),
                 mem_type,
                 description,
@@ -145,7 +184,8 @@ def build_index() -> dict:
                 f"{path.stat().st_mtime:.0f}",
             ),
         )
-        counts[scope] = counts.get(scope, 0) + 1
+        key = f"{scope}_{tier}"
+        counts[key] = counts.get(key, 0) + 1
     conn.commit()
     conn.close()
     return counts
