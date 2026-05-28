@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# Installer artifacts (in case someone copies into the repo by mistake)
+*.loom-backup-*
+*.pre-loom
+
+# Logs / scratch
+*.log
+.precompact-sweep.log
+
+# Editor scratch
+*.swp
+*~
+
+# Local memory FTS index (if someone tests in-tree)
+skills/memory/scripts/.memory-index.db

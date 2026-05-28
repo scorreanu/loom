@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# memctl — single entrypoint for the memory skill
+#
+# Usage:
+#   memctl search "<query>" [--type T] [--scope all|global|project] [--epic K] [--limit N]
+#   memctl read <name>
+#   memctl links <name> [--hops 1|2]
+#   memctl reindex
+#   memctl route "<one-line description>"
+
+set -euo pipefail
+
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SKILL_DIR="$(cd "$SCRIPTS_DIR/.." && pwd)"
+PY="${PYTHON:-python3}"
+
+usage() {
+  sed -n '2,12p' "$0"
+  exit 1
+}
+
+[ $# -ge 1 ] || usage
+cmd="$1"; shift
+
+case "$cmd" in
+  search)
+    exec "$PY" "$SCRIPTS_DIR/search.py" "$@"
+    ;;
+  read)
+    [ $# -ge 1 ] || { echo "memctl read: missing <name>" >&2; exit 2; }
+    name="$1"
+    # Look up the path from the index; fall back to a glob if missing.
+    path=$("$PY" - "$name" <<'PY'
+import json, sqlite3, sys
+from pathlib import Path
+name = sys.argv[1]
+db = Path.home() / ".claude" / "memory" / ".index.db"
+if db.exists():
+    conn = sqlite3.connect(db)
+    row = conn.execute("SELECT path FROM memories WHERE name = ? LIMIT 1", (name,)).fetchone()
+    if row:
+        print(row[0]); sys.exit(0)
+# fallback: search the two tiers by file stem
+candidates = []
+for base in [Path.home()/".claude"/"memory", Path.home()/".claude"/"projects"]:
+    if base.is_dir():
+        candidates += list(base.rglob(f"{name}.md"))
+if candidates:
+    print(candidates[0])
+else:
+    sys.exit(1)
+PY
+)
+    if [ -z "${path:-}" ]; then
+      echo "memctl read: no memory named '$name'" >&2
+      exit 1
+    fi
+    cat "$path"
+    ;;
+  links)
+    exec "$PY" "$SCRIPTS_DIR/links.py" "$@"
+    ;;
+  reindex)
+    exec "$PY" "$SCRIPTS_DIR/reindex.py"
+    ;;
+  route)
+    [ $# -ge 1 ] || { echo "memctl route: missing description" >&2; exit 2; }
+    desc="$*"
+    routes_md="$SKILL_DIR/routes.md"
+    "$PY" - "$desc" "$routes_md" <<'PY'
+import re, sys
+desc = sys.argv[1].lower()
+routes = open(sys.argv[2]).read()
+
+GLOBAL_HINTS = [
+    (r"\b(sergio|user|i prefer|my preference|my (role|team|name)|terse|verbose|communication)\b", "user identity / preference"),
+    (r"\b(linear|jira workspace|slack channel|company-wide|always|never|every (session|repo))\b", "cross-cutting workflow / external system"),
+    (r"\b(language|english|spanish|portuguese|locale|timezone)\b", "user locale / language preference"),
+    (r"\b(workflow|harness|tooling|claude|agent)\b", "lesson about working with the agent"),
+]
+PROJECT_HINTS = [
+    (r"\b(repo|service|microservice|datomic|kafka|dynamodb|s3|grafana board|dashboard|api/|endpoint)\b", "service or repo-specific"),
+    (r"\b(siriguejo|stadium|brodium|brock|blissey|nupay|warriv|barreirinha|itaipu|archipelago)\b", "specific service name"),
+    (r"\b(besec-\d+|frdsd-\d+|epic|handoff|blocker|migration|pr #\d+)\b", "project state / epic-scoped"),
+    (r"\b(scorer|rule|adapter|namespace|defmethod|defflow|defn)\b", "code-level fact"),
+]
+
+def first_match(hints):
+    for pat, why in hints:
+        if re.search(pat, desc):
+            return why
+    return None
+
+g_why = first_match(GLOBAL_HINTS)
+p_why = first_match(PROJECT_HINTS)
+
+if g_why and not p_why:
+    print(f"global  ({g_why})")
+elif p_why and not g_why:
+    print(f"project ({p_why})")
+elif g_why and p_why:
+    # both fired — favor project per the routes.md rule, but flag it
+    print(f"project ({p_why}; also matched global signal: {g_why} — ambiguous, prefer project)")
+else:
+    print("project (no global signal detected; defaulting per routes.md ambiguity rule)")
+PY
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "memctl: unknown command '$cmd'" >&2
+    usage
+    ;;
+esac
